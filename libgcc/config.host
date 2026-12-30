@@ -119,6 +119,8 @@ frv*)	cpu_type=frv
 	;;
 ft32*)	cpu_type=ft32
 	;;
+f64*)	cpu_type=f64
+	;;
 moxie*)	cpu_type=moxie
 	;;
 i[34567]86-*-*)
@@ -1145,6 +1147,10 @@ mmix-knuth-mmixware)
 	;;
 mn10300-*-*)
 	tmake_file=t-fdpbit
+	;;
+f64-*-elf*)
+	tmake_file="$tmake_file f64/t-f64 t-softfp-sfdf t-softfp-excl t-softfp"
+	extra_parts="$extra_parts crti.o crtn.o crtbegin.o crtend.o"
 	;;
 moxie-*-elf | moxie-*-moxiebox* | moxie-*-uclinux* | moxie-*-rtems*)
 	tmake_file="$tmake_file moxie/t-moxie t-softfp-sfdf t-softfp-excl t-softfp"

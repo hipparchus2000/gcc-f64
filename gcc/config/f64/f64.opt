@@ -1,0 +1,37 @@
+; F64 options. Copyright (C) 2026 Free Software Foundation, Inc.
+; Part of GCC; see COPYING3.
+
+HeaderInclude
+config/f64/f64-opts.h
+
+Enum
+Name(f64_abi_type) Type(enum f64_abi_type)
+Known F64 ABIs.
+
+EnumValue
+Enum(f64_abi_type) String(lp64) Value(ABI_LP64)
+
+EnumValue
+Enum(f64_abi_type) String(lp64d-f64) Value(ABI_LP64D_F64)
+
+Enum
+Name(f64_cmodel_type) Type(enum f64_cmodel_type)
+Known F64 code models.
+
+EnumValue
+Enum(f64_cmodel_type) String(small) Value(CMODEL_SMALL)
+
+EnumValue
+Enum(f64_cmodel_type) String(medium) Value(CMODEL_MEDIUM)
+
+mabi=
+Target RejectNegative Joined Enum(f64_abi_type) Var(f64_abi) Init(ABI_LP64)
+-mabi=ABI\tSpecify the ABI.
+
+march=
+Target RejectNegative Joined Var(f64_arch_string)
+-march=ARCH\tSpecify the architecture.
+
+mcmodel=
+Target RejectNegative Joined Enum(f64_cmodel_type) Var(f64_cmodel) Init(CMODEL_SMALL)
+-mcmodel=MODEL\tSpecify the code model.

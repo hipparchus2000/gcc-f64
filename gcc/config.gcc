@@ -1896,6 +1896,12 @@ amdgcn-*-amdhsa)
 	gcc_cv_initfini_array=yes
 	thread_file=gcn
 	;;
+f64-*-elf*)
+	tm_file="elfos.h newlib-stdint.h ${tm_file} ${cpu_type}/elf.h"
+	tmake_file="${tmake_file} f64/t-f64"
+	c_target_objs="${c_target_objs} f64-c.o"
+	gcc_cv_initfini_array=yes
+	;;
 moxie-*-elf)
 	tm_file="elfos.h newlib-stdint.h ${tm_file}"
 	tmake_file="${tmake_file} moxie/t-moxie"

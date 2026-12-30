@@ -1,0 +1,2 @@
+MULTILIB_OPTIONS = mabi=lp64/mabi=lp64d-f64
+MULTILIB_DIRNAMES = lp64 lp64d-f64

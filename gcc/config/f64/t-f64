@@ -1,0 +1,10 @@
+MULTILIB_OPTIONS = mabi=lp64/mabi=lp64d-f64
+MULTILIB_DIRNAMES = lp64 lp64d-f64
+MULTILIB_EXCEPTIONS =
+MULTILIB_OSDIRNAMES = ../lib64 ../lib64d-f64
+f64.o: $(srcdir)/config/f64/f64.cc $(CONFIG_H) $(SYSTEM_H) coretypes.h $(TM_H) $(RTL_H) $(REGS_H) $(TM_P_H) $(TARGET_H)
+f64-c.o: $(srcdir)/config/f64/f64-c.cc $(CONFIG_H) $(SYSTEM_H) coretypes.h $(TM_H) $(TREE_H) output.h $(C_COMMON_H) $(TARGET_H)
+f64-c.o: $(srcdir)/config/f64/f64-c.cc
+	$(COMPILER) -c $(ALL_COMPILERFLAGS) $(ALL_CPPFLAGS) $(INCLUDES) $(srcdir)/config/f64/f64-c.cc
+f64.o: $(srcdir)/config/f64/f64.cc
+	$(COMPILER) -c $(ALL_COMPILERFLAGS) $(ALL_CPPFLAGS) $(INCLUDES) $(srcdir)/config/f64/f64.cc
