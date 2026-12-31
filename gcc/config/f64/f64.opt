@@ -35,3 +35,17 @@ Target RejectNegative Joined Var(f64_arch_string)
 mcmodel=
 Target RejectNegative Joined Enum(f64_cmodel_type) Var(f64_cmodel) Init(CMODEL_SMALL)
 -mcmodel=MODEL\tSpecify the code model.
+
+Enum
+Name(f64_tune_type) Type(enum f64_tune_type)
+Known F64 tunes.
+
+EnumValue
+Enum(f64_tune_type) String(inorder) Value(F64_TUNE_INORDER)
+
+EnumValue
+Enum(f64_tune_type) String(ooo) Value(F64_TUNE_OOO)
+
+mtune=
+Target RejectNegative Joined Enum(f64_tune_type) Var(f64_tune) Init(F64_TUNE_DEFAULT)
+-mtune=TUNE\tSpecify the microarchitecture tune (inorder or ooo).

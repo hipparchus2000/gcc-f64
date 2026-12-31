@@ -46,8 +46,24 @@ struct GTY(()) machine_function {
 };
 static struct machine_function *f64_init_machine_status (void)
 { return ggc_cleared_alloc<machine_function> (); }
+int f64_tune_attr = F64_TUNE_INORDER;
+static int f64_sched_issue_rate (void) { return f64_tune_attr == F64_TUNE_OOO ? 2 : 1; }
+static void f64_trampoline_init (rtx m_tramp, tree fndecl, rtx chain_value)
+{
+  static const uint32_t code[4] = { 0x16700000, 0x36538018, 0x36738010, 0x5e028000 };
+  for (int i = 0; i < 4; i++)
+    emit_move_insn (adjust_address (m_tramp, SImode, i * 4), gen_int_mode (code[i], SImode));
+  emit_move_insn (adjust_address (m_tramp, Pmode, 16), chain_value);
+  emit_move_insn (adjust_address (m_tramp, Pmode, 24), XEXP (DECL_RTL (fndecl), 0));
+  rtx addr = force_reg (Pmode, XEXP (m_tramp, 0));
+  rtx end = gen_reg_rtx (Pmode);
+  emit_insn (gen_adddi3 (end, addr, GEN_INT (TRAMPOLINE_SIZE)));
+  emit_insn (gen_clear_cache (addr, end));
+}
 void f64_option_override (void)
 {
+  f64_tune_attr = (f64_tune == F64_TUNE_DEFAULT)
+    ? (TARGET_HARD_FLOAT ? F64_TUNE_OOO : F64_TUNE_INORDER) : (int) f64_tune;
   init_machine_status = &f64_init_machine_status;
   /* Slice 6: IE+LE TLS only (Jeff ABI decision 5); GD/LD deferred,
      so the default TLS model is initial-exec, not global-dynamic.  */
@@ -129,6 +145,18 @@ f64_output_cstore (rtx *operands)
     }
 }
 const char *
+f64_output_amo (rtx *operands)
+{
+  /* operands[3] = AMO operation code (ISA funct[4:0]).  */
+  static const char *names[] = { "amoadd", "amoswap", "amoxor",
+    "amoand", "amoor", "amomin", "amomax", "amominu", "amomaxu" };
+  static char buf[64];
+  snprintf (buf, sizeof buf, "%s.%s %%0, %%2, %%A1",
+            names[INTVAL (operands[3])],
+            GET_MODE (operands[0]) == SImode ? "w" : "d");
+  return buf;
+}
+const char *
 f64_output_movdi (rtx *operands, int which_alternative)
 {
   switch (which_alternative)
@@ -162,8 +190,10 @@ f64_output_movdi (rtx *operands, int which_alternative)
     return "la.pic %0, %1";
   return "la %0, %1";
 }
-void f64_print_operand (FILE *file, rtx x, int)
+void f64_print_operand (FILE *file, rtx x, int code)
 {
+  if (code == 'A' && MEM_P (x))
+    { fprintf (file, "(%s)", reg_names[REGNO (XEXP (x, 0))]); return; }
   if (REG_P (x)) fprintf (file, "%s", reg_names[REGNO (x)]);
   else if (MEM_P (x)) output_address (GET_MODE (x), XEXP (x, 0));
   else if (CONST_INT_P (x)) fprintf (file, HOST_WIDE_INT_PRINT_DEC, INTVAL (x));
@@ -395,6 +425,9 @@ static bool f64_hard_regno_mode_ok (unsigned regno, machine_mode mode)
 {
   if (regno < 32) return GET_MODE_SIZE (mode) <= 8 && !f64_mask_mode_p (mode);
   if (regno < 64)
+    /* SI/DI allowed: movdi/movsi f alternatives are fmv.x.d/fmv.d.x
+       bit moves.  Without this LRA loops reloading a DI constant
+       (torture 20011019-1, hard ABI).  */
     return TARGET_HARD_FLOAT
       && (mode == SFmode || mode == DFmode || f64_vector_mode_p (mode));
   if (regno < 72) return TARGET_HARD_FLOAT && f64_mask_mode_p (mode);
@@ -496,6 +529,10 @@ static unsigned char f64_class_max_nregs (reg_class_t rclass,
 }
 static bool f64_can_eliminate (const int, const int) { return true; }
 static bool f64_frame_pointer_required (void) { return false; }
+#undef TARGET_TRAMPOLINE_INIT
+#define TARGET_TRAMPOLINE_INIT f64_trampoline_init
+#undef TARGET_SCHED_ISSUE_RATE
+#define TARGET_SCHED_ISSUE_RATE f64_sched_issue_rate
 #undef TARGET_LEGITIMATE_ADDRESS_P
 #define TARGET_LEGITIMATE_ADDRESS_P f64_legitimate_address_p_hook
 #undef TARGET_HARD_REGNO_MODE_OK
@@ -847,7 +884,14 @@ f64_promote_function_mode (const_tree type, machine_mode mode,
   *punsignedp = unsignedp;
   return smode;
 }
-static bool f64_legitimate_constant_p (machine_mode, rtx) { return true; }
+static bool
+f64_legitimate_constant_p (machine_mode, rtx x)
+{
+  /* const(symbol+offset) has no movdi alternative (S is a bare
+     symbol): it must go through the constant pool.  Claiming it
+     legitimate makes LRA loop reloading it (torture 20011019-1).  */
+  return GET_CODE (x) != CONST;
+}
 static bool
 f64_function_ok_for_sibcall (tree, tree)
 {
@@ -1596,6 +1640,50 @@ f64_expand_reduc (machine_mode mode, rtx dst, rtx src, rtx_code code)
                           OPTAB_LIB_WIDEN);
     }
   emit_move_insn (dst, acc);
+}
+
+void
+f64_expand_vec_scalar_binop (machine_mode mode, rtx dst, rtx a, rtx b,
+                             rtx_code code)
+{
+  /* No vector div/mod in the ISA: scalarise lane by lane.  */
+  scalar_mode inner = GET_MODE_INNER (mode);
+  int nunits = GET_MODE_NUNITS (mode);
+  bool uns = (code == UDIV || code == UMOD);
+  if (!REG_P (a)) a = force_reg (mode, a);
+  if (!REG_P (b)) b = force_reg (mode, b);
+  rtx tmp = gen_reg_rtx (mode);
+  emit_move_insn (tmp, CONST0_RTX (mode));
+  for (int i = 0; i < nunits; i++)
+    {
+      rtx ea = gen_reg_rtx (inner), eb = gen_reg_rtx (inner);
+      f64_expand_vec_extract (mode, ea, a, GEN_INT (i));
+      f64_expand_vec_extract (mode, eb, b, GEN_INT (i));
+      machine_mode wmode = inner;
+      rtx wa = ea, wb = eb;
+      if (GET_MODE_CLASS (inner) == MODE_INT
+          && GET_MODE_SIZE (inner) < 4)
+        {
+          wmode = SImode;
+          wa = gen_reg_rtx (SImode); wb = gen_reg_rtx (SImode);
+          emit_move_insn (wa, gen_rtx_fmt_e (uns ? ZERO_EXTEND : SIGN_EXTEND,
+                                             SImode, ea));
+          emit_move_insn (wb, gen_rtx_fmt_e (uns ? ZERO_EXTEND : SIGN_EXTEND,
+                                             SImode, eb));
+        }
+      optab op = code == DIV ? sdiv_optab
+        : code == MOD ? smod_optab
+        : code == UDIV ? udiv_optab : umod_optab;
+      rtx r = expand_binop (wmode, op, wa, wb, NULL_RTX, uns,
+                            OPTAB_LIB_WIDEN);
+      rtx elt = gen_reg_rtx (inner);
+      if (wmode != inner)
+        emit_move_insn (elt, gen_rtx_TRUNCATE (inner, r));
+      else
+        emit_move_insn (elt, r);
+      f64_expand_vec_set (mode, tmp, elt, GEN_INT (i));
+    }
+  emit_move_insn (dst, tmp);
 }
 
 struct gcc_target targetm = TARGET_INITIALIZER;

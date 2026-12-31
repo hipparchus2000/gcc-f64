@@ -15,6 +15,7 @@ extern const char *f64_output_branch (rtx *, rtx_insn *);
 extern long f64_initial_elimination_offset (int, int);
 extern const char *f64_output_cstore (rtx *);
 extern const char *f64_output_movdi (rtx *, int);
+extern const char *f64_output_amo (rtx *);
 extern bool f64_vector_mode_p (machine_mode);
 extern bool f64_mask_mode_p (machine_mode);
 extern void f64_expand_mov_vector (machine_mode, rtx, rtx);
@@ -27,4 +28,5 @@ extern void f64_expand_vec_init (machine_mode, rtx, rtx);
 extern void f64_expand_vec_perm (machine_mode, rtx, rtx, rtx, rtx);
 extern void f64_expand_reduc (machine_mode, rtx, rtx, rtx_code);
 extern void f64_expand_vec_broadcast (machine_mode, rtx, rtx);
+extern void f64_expand_vec_scalar_binop (machine_mode, rtx, rtx, rtx, rtx_code);
 #endif

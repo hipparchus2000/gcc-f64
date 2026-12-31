@@ -7,4 +7,5 @@
 #define GCC_F64_OPTS_H
 enum f64_abi_type { ABI_LP64, ABI_LP64D_F64 };
 enum f64_cmodel_type { CMODEL_SMALL, CMODEL_MEDIUM };
+enum f64_tune_type { F64_TUNE_INORDER, F64_TUNE_OOO, F64_TUNE_DEFAULT };
 #endif

@@ -1,0 +1,2 @@
+# __int128 conversions (torture pr49218 __fixsfti).
+softfp_int_modes += ti

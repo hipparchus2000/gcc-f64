@@ -22,3 +22,5 @@
 (define_mode_iterator VMASK [V16BI V8BI V4BI V2BI])
 (define_mode_attr maskmode [(V16QI "V16BI") (V8HI "V8BI") (V4SI "V4BI")
                              (V2DI "V2BI") (V4SF "V4BI") (V2DF "V2BI")])
+(define_mode_iterator AMO [SI DI])
+(define_mode_attr amosuffix [(SI "w") (DI "d")])

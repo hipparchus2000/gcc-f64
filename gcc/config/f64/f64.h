@@ -122,7 +122,11 @@ typedef struct { int num_gprs; int num_fprs; } CUMULATIVE_ARGS;
 #define INDEX_REG_CLASS NO_REGS
 #define REGNO_OK_FOR_BASE_P(N) ((N) < 32)
 #define REGNO_OK_FOR_INDEX_P(N) 0
-#define TRAMPOLINE_SIZE 32
+#define STATIC_CHAIN_REGNUM 7 /* t2, as RV64; t0 is prologue scratch */
+#define TRAMPOLINE_CODE_SIZE 16
+#define TRAMPOLINE_SIZE (TRAMPOLINE_CODE_SIZE + 16)
+#define TRAMPOLINE_ALIGNMENT 64
+extern int f64_tune_attr;
 #define FUNCTION_ARG_REGNO_P(N) \
   (((N) >= 10 && (N) <= 17) \
    || (TARGET_HARD_FLOAT && (N) >= 40 && (N) <= 47))
