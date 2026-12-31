@@ -39,7 +39,7 @@
 #define BIGGEST_ALIGNMENT 128
 #define STRUCTURE_SIZE_BOUNDARY 8
 #define EMPTY_FIELD_BOUNDARY 8
-#define FIRST_PSEUDO_REGISTER 72
+#define FIRST_PSEUDO_REGISTER 74
 #define REGISTER_NAMES { \
   "zero","ra","sp","gp","tp","t0","t1","t2", \
   "fp","s1","a0","a1","a2","a3","a4","a5", \
@@ -49,7 +49,7 @@
   "v8","v9","v10","v11","v12","v13","v14","v15", \
   "v16","v17","v18","v19","v20","v21","v22","v23", \
   "v24","v25","v26","v27","v28","v29","v30","v31", \
-  "k0","k1","k2","k3","k4","k5","k6","k7" }
+  "k0","k1","k2","k3","k4","k5","k6","k7", "argp","framep" }
 #define ADDITIONAL_REGISTER_NAMES { { "s0", 8 } }
 enum reg_class { NO_REGS, GENERAL_REGS, FP_REGS, MASK_REGS, ALL_REGS, LIM_REG_CLASSES };
 #define N_REG_CLASSES (int) LIM_REG_CLASSES
@@ -67,23 +67,23 @@ enum reg_class { NO_REGS, GENERAL_REGS, FP_REGS, MASK_REGS, ALL_REGS, LIM_REG_CL
   0,2,3,4, \
   32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47, \
   48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63, \
-  64,65,66,67,68,69,70,71 }
+  64,65,66,67,68,69,70,71, 72,73 }
 #define FIXED_REGISTERS { \
   1,0,1,1,1,0,0,0, 0,0,0,0,0,0,0,0, \
   0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, \
   1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, \
   1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, \
-  1,1,1,1,1,1,1,1 }
+  1,1,1,1,1,1,1,1, 1,1 }
 #define CALL_USED_REGISTERS { \
   1,1,1,1,1,1,1,1, 0,0,1,1,1,1,1,1, \
   1,1,0,0,0,0,0,0, 0,0,0,0,1,1,1,1, \
   1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, \
   1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, \
-  1,1,1,1,1,1,1,1 }
+  1,1,1,1,1,1,1,1, 1,1 }
 #define STACK_POINTER_REGNUM 2
-#define FRAME_POINTER_REGNUM 8
+#define FRAME_POINTER_REGNUM 73
 #define HARD_FRAME_POINTER_REGNUM 8
-#define ARG_POINTER_REGNUM 8
+#define ARG_POINTER_REGNUM 72
 #define RETURN_ADDR_REGNUM 1
 #define EH_RETURN_DATA_REGNO(N) ((N) < 4 ? (N) + 10 : INVALID_REGNUM)
 #define EH_RETURN_STACKADJ_RTX gen_rtx_REG (Pmode, 14)
@@ -98,7 +98,12 @@ enum reg_class { NO_REGS, GENERAL_REGS, FP_REGS, MASK_REGS, ALL_REGS, LIM_REG_CL
 #define FIRST_PARM_OFFSET(FNDECL) 0
 #define ACCUMULATE_OUTGOING_ARGS 1
 #define ELIMINABLE_REGS { { ARG_POINTER_REGNUM, STACK_POINTER_REGNUM }, \
-                          { FRAME_POINTER_REGNUM, STACK_POINTER_REGNUM } }
+                          { ARG_POINTER_REGNUM, HARD_FRAME_POINTER_REGNUM }, \
+                          { FRAME_POINTER_REGNUM, STACK_POINTER_REGNUM }, \
+                          { FRAME_POINTER_REGNUM, HARD_FRAME_POINTER_REGNUM } }
+#define PROMOTE_MODE(MODE, UNSIGNEDP, TYPE) \
+  if (GET_MODE_CLASS (MODE) == MODE_INT && GET_MODE_SIZE (MODE) < UNITS_PER_WORD) \
+    { if ((MODE) == SImode) (UNSIGNEDP) = 0; (MODE) = word_mode; }
 #define INITIAL_ELIMINATION_OFFSET(FROM, TO, OFFSET) \
   ((OFFSET) = f64_initial_elimination_offset ((FROM), (TO)))
 typedef struct { int num_gprs; } CUMULATIVE_ARGS;

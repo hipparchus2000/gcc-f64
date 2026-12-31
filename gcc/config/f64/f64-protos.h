@@ -12,4 +12,5 @@ extern bool f64_legitimate_address_p (machine_mode, rtx, bool, code_helper);
 extern void f64_cpu_cpp_builtins (void *);
 extern const char *f64_output_branch (rtx *, rtx_insn *);
 extern long f64_initial_elimination_offset (int, int);
+extern const char *f64_output_cstore (rtx *);
 #endif

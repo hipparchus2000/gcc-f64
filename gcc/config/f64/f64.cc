@@ -19,6 +19,7 @@
 #include "tree.h"
 #include "stringpool.h"
 #include "attribs.h"
+#include "alias.h"
 #include "stor-layout.h"
 #include "calls.h"
 #include "function.h"
@@ -38,8 +39,14 @@
 #include "targhooks.h"
 #include "target-def.h"
 
+struct GTY(()) machine_function {
+  int varargs_size; /* callee-allocated reg varargs save area, top of frame */
+};
+static struct machine_function *f64_init_machine_status (void)
+{ return ggc_cleared_alloc<machine_function> (); }
 void f64_option_override (void)
 {
+  init_machine_status = &f64_init_machine_status;
   if (f64_arch_string && strcmp (f64_arch_string, "f64") != 0)
     error ("unknown architecture %qs; only %<f64%> is supported in slice 1",
            f64_arch_string);
@@ -82,6 +89,24 @@ f64_output_branch (rtx *operands, rtx_insn *)
     }
 }
 
+const char *
+f64_output_cstore (rtx *operands)
+{
+  switch (GET_CODE (operands[1]))
+    {
+    case LT:  return "slt %0, %2, %3";
+    case LTU: return "sltu %0, %2, %3";
+    case GT:  return "slt %0, %3, %2";
+    case GTU: return "sltu %0, %3, %2";
+    case LE:  return "slt %0, %3, %2\n\txori %0, %0, 1";
+    case LEU: return "sltu %0, %3, %2\n\txori %0, %0, 1";
+    case GE:  return "slt %0, %2, %3\n\txori %0, %0, 1";
+    case GEU: return "sltu %0, %2, %3\n\txori %0, %0, 1";
+    case EQ:  return "xor %0, %2, %3\n\tsltiu %0, %0, 1";
+    case NE:  return "xor %0, %2, %3\n\tsltu %0, zero, %0";
+    default: gcc_unreachable ();
+    }
+}
 void f64_print_operand (FILE *file, rtx x, int)
 {
   if (REG_P (x)) fprintf (file, "%s", reg_names[REGNO (x)]);
@@ -115,18 +140,33 @@ f64_saved_reg_count (void)
 {
   return __builtin_popcount (f64_saved_reg_mask ());
 }
+static HOST_WIDE_INT f64_top_area (void) /* varargs save + pretend, above locals */
+{
+  HOST_WIDE_INT top = crtl->args.pretend_args_size;
+  if (cfun && cfun->machine) top += cfun->machine->varargs_size;
+  return top;
+}
 static HOST_WIDE_INT f64_frame_size (void)
 {
   HOST_WIDE_INT size = get_frame_size () + crtl->outgoing_args_size;
   if (size || f64_saved_reg_count () || !crtl->is_leaf
-      || crtl->calls_eh_return)
+      || crtl->calls_eh_return || f64_top_area ())
     size += 8 * (1 + f64_saved_reg_count ()); /* ra + callee-saved */
+  size += f64_top_area ();
   return (size + 15) & ~15;
 }
 long
-f64_initial_elimination_offset (int, int)
+f64_initial_elimination_offset (int from, int to)
 {
-  return (long) f64_frame_size ();
+  HOST_WIDE_INT total = f64_frame_size ();
+  if (to == HARD_FRAME_POINTER_REGNUM)
+    return (long) (from == ARG_POINTER_REGNUM
+                     ? (cfun && cfun->machine ? cfun->machine->varargs_size : 0)
+                     : 0);
+  /* to stack pointer: arg pointer sits below pretend area */
+  if (from == ARG_POINTER_REGNUM)
+    return (long) (total - crtl->args.pretend_args_size);
+  return (long) (total - f64_top_area ());
 }
 void f64_expand_prologue (void)
 {
@@ -156,7 +196,7 @@ void f64_expand_prologue (void)
       }
   if (frame_pointer_needed)
     emit_insn (gen_adddi3 (gen_rtx_REG (Pmode, HARD_FRAME_POINTER_REGNUM),
-                           sp, GEN_INT (size)));
+                           sp, GEN_INT (size - f64_top_area ())));
 }
 void f64_expand_epilogue (void)
 {
@@ -231,27 +271,153 @@ static bool f64_frame_pointer_required (void) { return false; }
 #undef TARGET_FRAME_POINTER_REQUIRED
 #define TARGET_FRAME_POINTER_REQUIRED f64_frame_pointer_required
 
+/* Slice 3: aggregates/varargs, RISC-V psABI rules adapted (soft-FP:
+   float/double are SI/DI GPR args; hard-FP classification later slice).
+   Aggregates <=16B in 1-2 GPRs (split reg/stack if only one left),
+   >16B or TFmode by reference; return mirrors, >16B sret.  */
+static HOST_WIDE_INT
+f64_arg_bytes (const function_arg_info &arg)
+{
+  if (arg.type && int_size_in_bytes (arg.type) >= 0)
+    return int_size_in_bytes (arg.type);
+  return GET_MODE_SIZE (arg.mode);
+}
+static bool
+f64_pass_by_reference (cumulative_args_t, const function_arg_info &arg)
+{
+  if (GET_MODE_CLASS (arg.mode) == MODE_FLOAT && GET_MODE_SIZE (arg.mode) > 8) return true;
+  HOST_WIDE_INT size = f64_arg_bytes (arg);
+  return size > 16;
+}
+static int
+f64_arg_words (const function_arg_info &arg)
+{
+  if (f64_pass_by_reference (cumulative_args_t (), arg)) return 1;
+  HOST_WIDE_INT size = f64_arg_bytes (arg);
+  if (size <= 0) size = GET_MODE_SIZE (arg.mode);
+  return (int) ((size + 7) / 8);
+}
+static int
+f64_arg_gpr_offset (CUMULATIVE_ARGS *cum, const function_arg_info &arg)
+{
+  int off = cum->num_gprs;
+  /* Doubleword-aligned unnamed (vararg) args start on even boundary.  */
+  if (!arg.named && f64_arg_bytes (arg) > 8
+      && arg.type && TYPE_ALIGN (arg.type) > 64)
+    off += off & 1;
+  return off;
+}
 static rtx f64_function_arg (cumulative_args_t cum_v, const function_arg_info &arg)
 {
   CUMULATIVE_ARGS *cum = get_cumulative_args (cum_v);
-  if (arg.end_marker_p () || cum->num_gprs >= 8) return NULL_RTX;
-  return gen_rtx_REG (arg.mode, 10 + cum->num_gprs);
+  if (arg.end_marker_p ()) return NULL_RTX;
+  int off = f64_arg_gpr_offset (cum, arg);
+  if (off >= 8) return NULL_RTX;
+  machine_mode mode = f64_pass_by_reference (cum_v, arg) ? Pmode : arg.mode;
+  return gen_rtx_REG (mode, 10 + off);
 }
-static void f64_function_arg_advance (cumulative_args_t cum_v, const function_arg_info &)
-{ get_cumulative_args (cum_v)->num_gprs += 1; }
-static rtx f64_function_value (const_tree ret_type, const_tree, bool)
-{ return gen_rtx_REG (TYPE_MODE (ret_type), 10); }
+static void f64_function_arg_advance (cumulative_args_t cum_v,
+                                      const function_arg_info &arg)
+{
+  CUMULATIVE_ARGS *cum = get_cumulative_args (cum_v);
+  int off = f64_arg_gpr_offset (cum, arg);
+  int words = f64_arg_words (arg);
+  cum->num_gprs = off + words;
+  if (cum->num_gprs > 8) cum->num_gprs = 8;
+}
+static int
+f64_arg_partial_bytes (cumulative_args_t cum_v, const function_arg_info &arg)
+{
+  CUMULATIVE_ARGS *cum = get_cumulative_args (cum_v);
+  int off = f64_arg_gpr_offset (cum, arg);
+  int words = f64_arg_words (arg);
+  if (off < 8 && off + words > 8) return (8 - off) * 8;
+  return 0;
+}
+static unsigned int
+f64_function_arg_boundary (machine_mode mode, const_tree type)
+{
+  unsigned int alignment = type ? TYPE_ALIGN (type)
+                                : GET_MODE_ALIGNMENT (mode);
+  return MIN (128, MAX (64, alignment));
+}
+static rtx f64_function_value (const_tree ret_type, const_tree fn, bool)
+{
+  int unsigned_p = TYPE_UNSIGNED (ret_type);
+  machine_mode mode = promote_function_mode (ret_type, TYPE_MODE (ret_type),
+                                             &unsigned_p, fn, 1);
+  return gen_rtx_REG (mode, 10);
+}
 static rtx f64_libcall_value (machine_mode mode, const_rtx)
 { return gen_rtx_REG (mode, 10); }
 static bool f64_function_value_regno_p (const unsigned int regno)
 { return regno == 10 || regno == 11; }
 static bool f64_return_in_memory (const_tree type, const_tree)
-{ return TYPE_MODE (type) == BLKmode && int_size_in_bytes (type) > 16; }
+{
+  if (GET_MODE_CLASS (TYPE_MODE (type)) == MODE_FLOAT && GET_MODE_SIZE (TYPE_MODE (type)) > 8) return true;
+  return int_size_in_bytes (type) > 16;
+}
+static void
+f64_setup_incoming_varargs (cumulative_args_t cum,
+                            const function_arg_info &arg,
+                            int *, int no_rtl)
+{
+  CUMULATIVE_ARGS local_cum = *get_cumulative_args (cum);
+  if (!TYPE_NO_NAMED_ARGS_STDARG_P (TREE_TYPE (current_function_decl))
+      || arg.type != NULL_TREE)
+    f64_function_arg_advance (pack_cumulative_args (&local_cum), arg);
+  int gp_saved = 8 - local_cum.num_gprs;
+  if (gp_saved < 0) gp_saved = 0;
+  cfun->machine->varargs_size = gp_saved * 8;
+  if (!no_rtl && gp_saved > 0)
+    {
+      /* Save area sits below pretend area, contiguous above with the
+         incoming stack args once va_start adjusts past pretend.  */
+      rtx ptr = plus_constant (Pmode, virtual_incoming_args_rtx,
+                               -gp_saved * 8);
+      rtx mem = gen_frame_mem (BLKmode, ptr);
+      set_mem_alias_set (mem, get_varargs_alias_set ());
+      move_block_from_reg (10 + local_cum.num_gprs, mem, gp_saved);
+    }
+}
+static void
+f64_va_start (tree valist, rtx nextarg)
+{
+  nextarg = plus_constant (Pmode, nextarg, -cfun->machine->varargs_size);
+  std_expand_builtin_va_start (valist, nextarg);
+}
+static machine_mode
+f64_promote_function_mode (const_tree type, machine_mode mode,
+                           int *punsignedp, const_tree, int)
+{
+  if (type != NULL_TREE) return promote_mode (type, mode, punsignedp);
+  int unsignedp = *punsignedp;
+  scalar_mode smode = as_a <scalar_mode> (mode);
+  PROMOTE_MODE (smode, unsignedp, type);
+  *punsignedp = unsignedp;
+  return smode;
+}
 static bool f64_legitimate_constant_p (machine_mode, rtx) { return true; }
 #undef TARGET_FUNCTION_ARG
 #define TARGET_FUNCTION_ARG f64_function_arg
 #undef TARGET_FUNCTION_ARG_ADVANCE
 #define TARGET_FUNCTION_ARG_ADVANCE f64_function_arg_advance
+#undef TARGET_ARG_PARTIAL_BYTES
+#define TARGET_ARG_PARTIAL_BYTES f64_arg_partial_bytes
+#undef TARGET_FUNCTION_ARG_BOUNDARY
+#define TARGET_FUNCTION_ARG_BOUNDARY f64_function_arg_boundary
+#undef TARGET_PASS_BY_REFERENCE
+#define TARGET_PASS_BY_REFERENCE f64_pass_by_reference
+#undef TARGET_SETUP_INCOMING_VARARGS
+#define TARGET_SETUP_INCOMING_VARARGS f64_setup_incoming_varargs
+#undef TARGET_EXPAND_BUILTIN_VA_START
+#define TARGET_EXPAND_BUILTIN_VA_START f64_va_start
+#undef TARGET_MUST_PASS_IN_STACK
+#define TARGET_MUST_PASS_IN_STACK must_pass_in_stack_var_size
+#undef TARGET_STRICT_ARGUMENT_NAMING
+#define TARGET_STRICT_ARGUMENT_NAMING hook_bool_CUMULATIVE_ARGS_true
+#undef TARGET_PROMOTE_FUNCTION_MODE
+#define TARGET_PROMOTE_FUNCTION_MODE f64_promote_function_mode
 #undef TARGET_FUNCTION_VALUE
 #define TARGET_FUNCTION_VALUE f64_function_value
 #undef TARGET_LIBCALL_VALUE
@@ -265,3 +431,4 @@ static bool f64_legitimate_constant_p (machine_mode, rtx) { return true; }
 #undef TARGET_ASM_ALIGNED_DI_OP
 #define TARGET_ASM_ALIGNED_DI_OP "\t.8byte\t"
 struct gcc_target targetm = TARGET_INITIALIZER;
+#include "gt-f64.h"

@@ -1149,7 +1149,7 @@ mn10300-*-*)
 	tmake_file=t-fdpbit
 	;;
 f64-*-elf*)
-	tmake_file="$tmake_file f64/t-f64 t-softfp-sfdf t-softfp-excl t-softfp"
+	tmake_file="$tmake_file f64/t-f64 t-softfp-sfdf t-softfp"
 	extra_parts="$extra_parts crti.o crtn.o crtbegin.o crtend.o"
 	;;
 moxie-*-elf | moxie-*-moxiebox* | moxie-*-uclinux* | moxie-*-rtems*)
