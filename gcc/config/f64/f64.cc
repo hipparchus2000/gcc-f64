@@ -47,6 +47,10 @@ static struct machine_function *f64_init_machine_status (void)
 void f64_option_override (void)
 {
   init_machine_status = &f64_init_machine_status;
+  /* Slice 6: IE+LE TLS only (Jeff ABI decision 5); GD/LD deferred,
+     so the default TLS model is initial-exec, not global-dynamic.  */
+  if (flag_tls_default == TLS_MODEL_GLOBAL_DYNAMIC)
+    flag_tls_default = TLS_MODEL_INITIAL_EXEC;
   if (f64_arch_string && strcmp (f64_arch_string, "f64") != 0)
     error ("unknown architecture %qs; only %<f64%> is supported in slice 1",
            f64_arch_string);
@@ -106,6 +110,38 @@ f64_output_cstore (rtx *operands)
     case NE:  return "xor %0, %2, %3\n\tsltu %0, zero, %0";
     default: gcc_unreachable ();
     }
+}
+const char *
+f64_output_movdi (rtx *operands, int which_alternative)
+{
+  switch (which_alternative)
+    {
+    case 0: return "addi %0, %1, 0";
+    case 1: return "ld %0, %1";
+    case 2: return "sd %1, %0";
+    case 3: return "addi %0, zero, %1";
+    case 5: return "li %0, %1";
+    default: break;
+    }
+  /* Reload/optimiser path for symbol addresses (slice 6): PIC goes
+     via GOT, TLS via IE/LE sequences, otherwise absolute la.  */
+  rtx x = operands[1];
+  if (SYMBOL_REF_P (x) && SYMBOL_REF_TLS_MODEL (x) == TLS_MODEL_LOCAL_EXEC)
+    return "la.tls.le %0, %1";
+  if (SYMBOL_REF_P (x) && SYMBOL_REF_TLS_MODEL (x) == TLS_MODEL_INITIAL_EXEC
+      && !SYMBOL_REF_LOCAL_P (x))
+    return "ld.tls.ie %0, %1";
+  if (SYMBOL_REF_P (x) && SYMBOL_REF_TLS_MODEL (x) == TLS_MODEL_INITIAL_EXEC)
+    return "la.tls.le %0, %1";
+  if (SYMBOL_REF_P (x) && SYMBOL_REF_TLS_MODEL (x) != 0)
+    return "la.tls.le %0, %1"; /* GD/LD rejected at expand */
+  if (flag_pic && SYMBOL_REF_P (x) && SYMBOL_REF_LOCAL_P (x))
+    return "la.pic %0, %1";
+  if (flag_pic && SYMBOL_REF_P (x))
+    return "ld.got %0, %1";
+  if (flag_pic && LABEL_REF_P (x))
+    return "la.pic %0, %1";
+  return "la %0, %1";
 }
 void f64_print_operand (FILE *file, rtx x, int)
 {
@@ -291,6 +327,16 @@ void f64_expand_epilogue (void)
   f64_emit_sp_adjust (size, false);
   emit_jump_insn (gen_return ());
 }
+void f64_expand_sibcall_epilogue (void)
+{
+  /* Restore callee-saved/ra and pop the frame, but do not return:
+     the sibling call jumps with ra already restored.  */
+  HOST_WIDE_INT size = f64_frame_size ();
+  if (!size) return;
+  f64_restore_saved ();
+  f64_emit_save_restore (RETURN_ADDR_REGNUM, Pmode, f64_ra_offset (), false);
+  f64_emit_sp_adjust (size, false);
+}
 void f64_expand_eh_epilogue (void)
 {
   /* ra already holds the handler address (set by eh_return expander);
@@ -322,6 +368,29 @@ f64_conditional_register_usage (void)
 static rtx
 f64_legitimize_address (rtx x, rtx, machine_mode)
 {
+  /* Slice 6: PIC/GOT and TLS symbol addresses go through the
+     unspec patterns, not the absolute la in movdi_internal.
+     Only during RTL expansion: later passes must not emit here.  */
+  if (currently_expanding_to_rtl && SYMBOL_REF_P (x)
+      && (SYMBOL_REF_TLS_MODEL (x) != 0 || flag_pic))
+    {
+      rtx reg = gen_reg_rtx (Pmode);
+      if (SYMBOL_REF_TLS_MODEL (x) == TLS_MODEL_LOCAL_EXEC)
+	emit_insn (gen_f64_tls_le (reg, x));
+      else if (SYMBOL_REF_TLS_MODEL (x) == TLS_MODEL_INITIAL_EXEC
+	       && !SYMBOL_REF_LOCAL_P (x))
+	emit_insn (gen_f64_tls_ie (reg, x));
+      else if (SYMBOL_REF_TLS_MODEL (x) == TLS_MODEL_INITIAL_EXEC)
+	emit_insn (gen_f64_tls_le (reg, x)); /* local: LE, no GOT */
+      else if (SYMBOL_REF_TLS_MODEL (x) != 0)
+	error ("F64 TLS: only initial-exec and local-exec models "
+	       "are supported (global/local-dynamic deferred)");
+      else if (SYMBOL_REF_LOCAL_P (x))
+	emit_insn (gen_f64_pic_addr (reg, x)); /* local: PC-rel, no GOT */
+      else
+	emit_insn (gen_f64_got_load (reg, x));
+      return reg;
+    }
   /* Big frames: reg + offset beyond imm15 -> compute the address.  */
   if (GET_CODE (x) == PLUS && REG_P (XEXP (x, 0))
       && CONST_INT_P (XEXP (x, 1))
@@ -676,6 +745,32 @@ f64_promote_function_mode (const_tree type, machine_mode mode,
   return smode;
 }
 static bool f64_legitimate_constant_p (machine_mode, rtx) { return true; }
+static bool
+f64_function_ok_for_sibcall (tree, tree)
+{
+  /* Varargs callees expect the register save area layout of a normal
+     call frame; keep those as ordinary calls.  PIC/GOT is not yet
+     supported, so no PLT restriction is needed here.  */
+  return !(cfun && cfun->machine && cfun->machine->varargs_size);
+}
+static bool
+f64_rtx_costs (rtx x, machine_mode, int, int, int *total, bool speed)
+{
+  if (!speed) return false;
+  switch (GET_CODE (x))
+    {
+    case DIV: case UDIV: case MOD: case UMOD:
+      *total = COSTS_N_INSNS (20); return true;
+    case MULT: *total = COSTS_N_INSNS (3); return true;
+    case SQRT: *total = COSTS_N_INSNS (16); return true;
+    case CALL: *total = COSTS_N_INSNS (8); return true;
+    case MEM: *total = COSTS_N_INSNS (2); return true;
+    default: return false;
+    }
+}
+static int
+f64_address_cost (rtx, machine_mode, addr_space_t, bool)
+{ return 1; }
 #undef TARGET_FUNCTION_ARG
 #define TARGET_FUNCTION_ARG f64_function_arg
 #undef TARGET_FUNCTION_ARG_ADVANCE
@@ -704,6 +799,29 @@ static bool f64_legitimate_constant_p (machine_mode, rtx) { return true; }
 #define TARGET_FUNCTION_VALUE_REGNO_P f64_function_value_regno_p
 #undef TARGET_RETURN_IN_MEMORY
 #define TARGET_RETURN_IN_MEMORY f64_return_in_memory
+#undef TARGET_FUNCTION_OK_FOR_SIBCALL
+#define TARGET_FUNCTION_OK_FOR_SIBCALL f64_function_ok_for_sibcall
+#undef TARGET_RTX_COSTS
+#define TARGET_RTX_COSTS f64_rtx_costs
+#undef TARGET_ADDRESS_COST
+#define TARGET_ADDRESS_COST f64_address_cost
+static bool
+f64_cannot_force_const_mem (machine_mode, rtx x)
+{
+  /* TLS/PIC symbol addresses must not be constant-pooled.  */
+  if (SYMBOL_REF_P (x))
+    return flag_pic || SYMBOL_REF_TLS_MODEL (x) != 0;
+  if (GET_CODE (x) == CONST)
+    return f64_cannot_force_const_mem (VOIDmode, XEXP (x, 0));
+  if (GET_CODE (x) == PLUS)
+    return f64_cannot_force_const_mem (VOIDmode, XEXP (x, 0))
+	   || f64_cannot_force_const_mem (VOIDmode, XEXP (x, 1));
+  return false;
+}
+#undef TARGET_CANNOT_FORCE_CONST_MEM
+#define TARGET_CANNOT_FORCE_CONST_MEM f64_cannot_force_const_mem
+#undef TARGET_HAVE_TLS
+#define TARGET_HAVE_TLS 1
 #undef TARGET_LEGITIMATE_CONSTANT_P
 #define TARGET_LEGITIMATE_CONSTANT_P f64_legitimate_constant_p
 #undef TARGET_ASM_ALIGNED_DI_OP

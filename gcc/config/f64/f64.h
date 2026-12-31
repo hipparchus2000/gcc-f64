@@ -143,6 +143,8 @@ typedef struct { int num_gprs; int num_fprs; } CUMULATIVE_ARGS;
 extern void f64_asm_function_prologue (FILE *);
 #endif
 #define CASE_VECTOR_MODE DImode
+#define ASM_OUTPUT_ADDR_VEC_ELT(STREAM, VALUE) \
+  fprintf (STREAM, "\t.8byte\t%sL%d\n", LOCAL_LABEL_PREFIX, VALUE)
 #define JUMP_TABLES_IN_TEXT_SECTION 0
 #define MAX_REGS_PER_ADDRESS 1
 #define REG_OK_FOR_BASE_P(X) \

@@ -15,3 +15,5 @@
 (define_predicate "reg_or_imm15_operand"
   (ior (match_operand 0 "register_operand")
        (match_operand 0 "imm15_operand")))
+(define_predicate "symbol_operand"
+  (match_code "symbol_ref,label_ref"))
