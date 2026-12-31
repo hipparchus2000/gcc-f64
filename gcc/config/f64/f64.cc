@@ -140,6 +140,21 @@ f64_saved_reg_count (void)
 {
   return __builtin_popcount (f64_saved_reg_mask ());
 }
+static unsigned int
+f64_saved_fp_mask (void)
+{
+  unsigned int mask = 0;
+  if (!TARGET_HARD_FLOAT) return 0;
+  for (int regno = 48; regno < 56; regno++) /* v16-v23 callee-saved */
+    if (df_regs_ever_live_p (regno))
+      mask |= 1u << (regno - 48);
+  return mask;
+}
+static int
+f64_saved_fp_count (void)
+{
+  return __builtin_popcount (f64_saved_fp_mask ());
+}
 static HOST_WIDE_INT f64_top_area (void) /* varargs save + pretend, above locals */
 {
   HOST_WIDE_INT top = crtl->args.pretend_args_size;
@@ -149,9 +164,9 @@ static HOST_WIDE_INT f64_top_area (void) /* varargs save + pretend, above locals
 static HOST_WIDE_INT f64_frame_size (void)
 {
   HOST_WIDE_INT size = get_frame_size () + crtl->outgoing_args_size;
-  if (size || f64_saved_reg_count () || !crtl->is_leaf
-      || crtl->calls_eh_return || f64_top_area ())
-    size += 8 * (1 + f64_saved_reg_count ()); /* ra + callee-saved */
+  if (size || f64_saved_reg_count () || f64_saved_fp_count ()
+      || !crtl->is_leaf || crtl->calls_eh_return || f64_top_area ())
+    size += 8 * (1 + f64_saved_reg_count () + f64_saved_fp_count ());
   size += f64_top_area ();
   return (size + 15) & ~15;
 }
@@ -168,58 +183,112 @@ f64_initial_elimination_offset (int from, int to)
     return (long) (total - crtl->args.pretend_args_size);
   return (long) (total - f64_top_area ());
 }
-void f64_expand_prologue (void)
+/* Add DELTA to SRC into DST, materialising DELTA in t0 when it does
+   not fit imm15 (big frames).  t0 is caller-saved and dead in the
+   prologue/epilogue.  Returns the final add insn.  */
+static rtx_insn *
+f64_emit_add_imm (rtx dst, rtx src, HOST_WIDE_INT delta)
 {
-  HOST_WIDE_INT size = f64_frame_size ();
-  if (!size) return;
+  if (delta >= -16384 && delta <= 16383)
+    return emit_insn (gen_adddi3 (dst, src, GEN_INT (delta)));
+  rtx t0 = gen_rtx_REG (Pmode, 5);
+  emit_move_insn (t0, GEN_INT (delta));
+  return emit_insn (gen_adddi3 (dst, src, t0));
+}
+static void
+f64_emit_sp_adjust (HOST_WIDE_INT delta, bool cfi_p)
+{
   rtx sp = gen_rtx_REG (Pmode, STACK_POINTER_REGNUM);
-  rtx ra = gen_rtx_REG (Pmode, RETURN_ADDR_REGNUM);
-  emit_insn (gen_adddi3 (sp, sp, GEN_INT (-size)));
-  /* Layout from sp: outgoing args, saved regs, locals (below fp).
-     Saved slots sit above outgoing, below locals -- not at the top,
-     which is where locals live.  */
-  HOST_WIDE_INT saved_base = crtl->outgoing_args_size;
-  emit_move_insn (gen_rtx_MEM (Pmode, plus_constant (Pmode, sp,
-                                                     saved_base
-                                                     + 8 * f64_saved_reg_count ())),
-                  ra);
+  rtx_insn *insn = f64_emit_add_imm (sp, sp, delta);
+  if (cfi_p)
+    {
+      RTX_FRAME_RELATED_P (insn) = 1;
+      rtx adjust = gen_rtx_SET (sp, gen_rtx_PLUS (Pmode, sp,
+                                                  GEN_INT (delta)));
+      REG_NOTES (insn) = alloc_reg_note (REG_CFA_ADJUST_CFA, adjust,
+                                         REG_NOTES (insn));
+    }
+}
+/* Save (SAVE_P) or restore REGNO at OFFSET from sp.  Offsets beyond
+   imm15 (huge outgoing-args area) go via t0.  Saves are frame-related
+   with a REG_CFA_OFFSET note so the FDE describes the slot.  */
+static void
+f64_emit_save_restore (int regno, machine_mode mode, HOST_WIDE_INT offset,
+                       bool save_p)
+{
+  rtx sp = gen_rtx_REG (Pmode, STACK_POINTER_REGNUM);
+  rtx reg = gen_rtx_REG (mode, regno);
+  rtx addr;
+  if (offset >= -16384 && offset <= 16383)
+    addr = plus_constant (Pmode, sp, offset);
+  else
+    {
+      rtx t0 = gen_rtx_REG (Pmode, 5);
+      emit_move_insn (t0, GEN_INT (offset));
+      emit_insn (gen_adddi3 (t0, sp, t0));
+      addr = t0;
+    }
+  rtx mem = gen_frame_mem (mode, addr);
+  rtx_insn *insn = save_p ? emit_move_insn (mem, reg)
+                          : emit_move_insn (reg, mem);
+  if (save_p)
+    {
+      RTX_FRAME_RELATED_P (insn) = 1;
+      rtx cfa_mem = gen_frame_mem (mode, plus_constant (Pmode, sp, offset));
+      rtx set = gen_rtx_SET (cfa_mem, reg);
+      REG_NOTES (insn) = alloc_reg_note (REG_CFA_OFFSET, set,
+                                         REG_NOTES (insn));
+    }
+}
+/* Slot layout from sp: outgoing args, saved GPRs, saved FPs, ra.  */
+static HOST_WIDE_INT
+f64_ra_offset (void)
+{
+  return crtl->outgoing_args_size
+    + 8 * (f64_saved_reg_count () + f64_saved_fp_count ());
+}
+static void
+f64_restore_saved (void)
+{
+  HOST_WIDE_INT base = crtl->outgoing_args_size;
   int slot = 0;
   unsigned int mask = f64_saved_reg_mask ();
   for (int regno = 8; regno < 32; regno++)
     if (mask & (1u << (regno - 8)))
-      {
-        emit_move_insn (gen_rtx_MEM (Pmode,
-                                     plus_constant (Pmode, sp,
-                                                    saved_base + 8 * slot)),
-                        gen_rtx_REG (Pmode, regno));
-        slot++;
-      }
+      f64_emit_save_restore (regno, Pmode, base + 8 * slot++, false);
+  unsigned int fmask = f64_saved_fp_mask ();
+  for (int regno = 48; regno < 56; regno++)
+    if (fmask & (1u << (regno - 48)))
+      f64_emit_save_restore (regno, DFmode, base + 8 * slot++, false);
+}
+void f64_expand_prologue (void)
+{
+  HOST_WIDE_INT size = f64_frame_size ();
+  if (!size) return;
+  f64_emit_sp_adjust (-size, true);
+  HOST_WIDE_INT base = crtl->outgoing_args_size;
+  int slot = 0;
+  unsigned int mask = f64_saved_reg_mask ();
+  for (int regno = 8; regno < 32; regno++)
+    if (mask & (1u << (regno - 8)))
+      f64_emit_save_restore (regno, Pmode, base + 8 * slot++, true);
+  unsigned int fmask = f64_saved_fp_mask ();
+  for (int regno = 48; regno < 56; regno++)
+    if (fmask & (1u << (regno - 48)))
+      f64_emit_save_restore (regno, DFmode, base + 8 * slot++, true);
+  f64_emit_save_restore (RETURN_ADDR_REGNUM, Pmode, f64_ra_offset (), true);
   if (frame_pointer_needed)
-    emit_insn (gen_adddi3 (gen_rtx_REG (Pmode, HARD_FRAME_POINTER_REGNUM),
-                           sp, GEN_INT (size - f64_top_area ())));
+    f64_emit_add_imm (gen_rtx_REG (Pmode, HARD_FRAME_POINTER_REGNUM),
+                      gen_rtx_REG (Pmode, STACK_POINTER_REGNUM),
+                      size - f64_top_area ());
 }
 void f64_expand_epilogue (void)
 {
   HOST_WIDE_INT size = f64_frame_size ();
   if (!size) { emit_jump_insn (gen_return ()); return; }
-  rtx sp = gen_rtx_REG (Pmode, STACK_POINTER_REGNUM);
-  rtx ra = gen_rtx_REG (Pmode, RETURN_ADDR_REGNUM);
-  HOST_WIDE_INT saved_base = crtl->outgoing_args_size;
-  int slot = 0;
-  unsigned int mask = f64_saved_reg_mask ();
-  for (int regno = 8; regno < 32; regno++)
-    if (mask & (1u << (regno - 8)))
-      {
-        emit_move_insn (gen_rtx_REG (Pmode, regno),
-                        gen_rtx_MEM (Pmode,
-                                     plus_constant (Pmode, sp,
-                                                    saved_base + 8 * slot)));
-        slot++;
-      }
-  emit_move_insn (ra, gen_rtx_MEM (Pmode, plus_constant (Pmode, sp,
-                                                         saved_base
-                                                         + 8 * f64_saved_reg_count ())));
-  emit_insn (gen_adddi3 (sp, sp, GEN_INT (size)));
+  f64_restore_saved ();
+  f64_emit_save_restore (RETURN_ADDR_REGNUM, Pmode, f64_ra_offset (), false);
+  f64_emit_sp_adjust (size, false);
   emit_jump_insn (gen_return ());
 }
 void f64_expand_eh_epilogue (void)
@@ -231,19 +300,8 @@ void f64_expand_eh_epilogue (void)
   rtx ra = gen_rtx_REG (Pmode, RETURN_ADDR_REGNUM);
   if (size)
     {
-      HOST_WIDE_INT saved_base = crtl->outgoing_args_size;
-      int slot = 0;
-      unsigned int mask = f64_saved_reg_mask ();
-      for (int regno = 8; regno < 32; regno++)
-        if (mask & (1u << (regno - 8)))
-          {
-            emit_move_insn (gen_rtx_REG (Pmode, regno),
-                            gen_rtx_MEM (Pmode,
-                                         plus_constant (Pmode, sp,
-                                                        saved_base + 8 * slot)));
-            slot++;
-          }
-      emit_insn (gen_adddi3 (sp, sp, GEN_INT (size)));
+      f64_restore_saved ();
+      f64_emit_sp_adjust (size, false);
     }
   emit_insn (gen_adddi3 (sp, sp, gen_rtx_REG (Pmode, 14)));
   emit_jump_insn (gen_indirect_jump (ra));
@@ -251,7 +309,35 @@ void f64_expand_eh_epilogue (void)
 static bool f64_hard_regno_mode_ok (unsigned regno, machine_mode mode)
 {
   if (regno < 32) return GET_MODE_SIZE (mode) <= 8;
-  return false; /* v/k fixed in slice 1 */
+  if (regno < 64) return mode == SFmode || mode == DFmode;
+  return false; /* k regs: no scalar mode yet */
+}
+static void
+f64_conditional_register_usage (void)
+{
+  /* v regs hold scalar FP only in the hard-float ABI.  */
+  for (int regno = 32; regno < 64; regno++)
+    fixed_regs[regno] = TARGET_HARD_FLOAT ? 0 : 1;
+}
+static rtx
+f64_legitimize_address (rtx x, rtx, machine_mode)
+{
+  /* Big frames: reg + offset beyond imm15 -> compute the address.  */
+  if (GET_CODE (x) == PLUS && REG_P (XEXP (x, 0))
+      && CONST_INT_P (XEXP (x, 1))
+      && (INTVAL (XEXP (x, 1)) < -16384 || INTVAL (XEXP (x, 1)) > 16383))
+    {
+      rtx reg = gen_reg_rtx (Pmode);
+      emit_insn (gen_adddi3 (reg, XEXP (x, 0), XEXP (x, 1)));
+      return reg;
+    }
+  return x;
+}
+static int
+f64_register_move_cost (machine_mode, reg_class_t from, reg_class_t to)
+{
+  if ((from == FP_REGS) != (to == FP_REGS)) return 4; /* fmv */
+  return 2;
 }
 static bool f64_modes_tieable_p (machine_mode, machine_mode) { return true; }
 static unsigned char f64_class_max_nregs (reg_class_t, machine_mode mode)
@@ -270,11 +356,22 @@ static bool f64_frame_pointer_required (void) { return false; }
 #define TARGET_CAN_ELIMINATE f64_can_eliminate
 #undef TARGET_FRAME_POINTER_REQUIRED
 #define TARGET_FRAME_POINTER_REQUIRED f64_frame_pointer_required
+#undef TARGET_CONDITIONAL_REGISTER_USAGE
+#define TARGET_CONDITIONAL_REGISTER_USAGE f64_conditional_register_usage
+#undef TARGET_LEGITIMIZE_ADDRESS
+#define TARGET_LEGITIMIZE_ADDRESS f64_legitimize_address
+#undef TARGET_REGISTER_MOVE_COST
+#define TARGET_REGISTER_MOVE_COST f64_register_move_cost
 
-/* Slice 3: aggregates/varargs, RISC-V psABI rules adapted (soft-FP:
-   float/double are SI/DI GPR args; hard-FP classification later slice).
+/* Aggregates/varargs/hard-FP classification.  RISC-V psABI rules
+   adapted to the F64 register file (Jeff, 30 Dec 2026): named
+   float/double args in v8-v15, v16-v23 callee-saved, unnamed
+   (vararg) FP in GPRs/stack so va_list stays a plain pointer.
    Aggregates <=16B in 1-2 GPRs (split reg/stack if only one left),
-   >16B or TFmode by reference; return mirrors, >16B sret.  */
+   >16B or TFmode by reference; return mirrors, >16B sret.
+   Hard-FP: one/two-float aggregates in FP regs, one-float+one-int
+   aggregates in an FP+GPR pair; if the FP regs run out the whole
+   argument falls back to the GPR/stack partition.  */
 static HOST_WIDE_INT
 f64_arg_bytes (const function_arg_info &arg)
 {
@@ -289,49 +386,214 @@ f64_pass_by_reference (cumulative_args_t, const function_arg_info &arg)
   HOST_WIDE_INT size = f64_arg_bytes (arg);
   return size > 16;
 }
+static bool f64_return_in_memory (const_tree, const_tree);
+struct f64_agg_field { const_tree type; HOST_WIDE_INT offset; };
+/* Flatten an aggregate to at most two scalar fields; -1 if it is
+   not a candidate for FP-register passing.  */
 static int
-f64_arg_words (const function_arg_info &arg)
+f64_flatten_aggregate (const_tree type, f64_agg_field *fields, int n,
+                       HOST_WIDE_INT offset)
 {
-  if (f64_pass_by_reference (cumulative_args_t (), arg)) return 1;
-  HOST_WIDE_INT size = f64_arg_bytes (arg);
-  if (size <= 0) size = GET_MODE_SIZE (arg.mode);
-  return (int) ((size + 7) / 8);
+  switch (TREE_CODE (type))
+    {
+    case RECORD_TYPE:
+      if (!COMPLETE_TYPE_P (type)
+          || TREE_CODE (TYPE_SIZE (type)) != INTEGER_CST)
+        return -1;
+      for (tree f = TYPE_FIELDS (type); f; f = DECL_CHAIN (f))
+        if (TREE_CODE (f) == FIELD_DECL)
+          {
+            if (DECL_BIT_FIELD (f)
+                && (DECL_SIZE (f) == NULL_TREE
+                    || integer_zerop (DECL_SIZE (f))))
+              continue; /* zero-width bit-field: C/C++ compatible */
+            n = f64_flatten_aggregate (TREE_TYPE (f), fields, n,
+                                       offset + int_byte_position (f));
+            if (n < 0) return -1;
+          }
+      return n;
+    case ARRAY_TYPE:
+      {
+        f64_agg_field sub[2];
+        int n_sub = f64_flatten_aggregate (TREE_TYPE (type), sub, 0, offset);
+        tree index = TYPE_DOMAIN (type);
+        tree elt_size = TYPE_SIZE_UNIT (TREE_TYPE (type));
+        if (n_sub <= 0 || !COMPLETE_TYPE_P (type) || !index
+            || !TYPE_MAX_VALUE (index) || !TYPE_MIN_VALUE (index)
+            || TREE_CODE (TYPE_MAX_VALUE (index)) != INTEGER_CST
+            || TREE_CODE (TYPE_MIN_VALUE (index)) != INTEGER_CST
+            || !tree_fits_uhwi_p (elt_size))
+          return -1;
+        HOST_WIDE_INT n_elts = tree_to_shwi (TYPE_MAX_VALUE (index))
+          - tree_to_shwi (TYPE_MIN_VALUE (index)) + 1;
+        for (HOST_WIDE_INT i = 0; i < n_elts; i++)
+          for (int j = 0; j < n_sub; j++)
+            {
+              if (n >= 2) return -1;
+              fields[n] = sub[j];
+              fields[n++].offset += i * tree_to_shwi (elt_size);
+            }
+        return n;
+      }
+    case COMPLEX_TYPE:
+      {
+        const_tree elt = TREE_TYPE (type);
+        if (n != 0 || !SCALAR_FLOAT_TYPE_P (elt)
+            || GET_MODE_SIZE (TYPE_MODE (elt)) > 8)
+          return -1;
+        fields[0].type = elt; fields[0].offset = offset;
+        fields[1].type = elt;
+        fields[1].offset = offset + GET_MODE_SIZE (TYPE_MODE (elt));
+        return 2;
+      }
+    default:
+      if (n < 2
+          && ((SCALAR_FLOAT_TYPE_P (type)
+               && GET_MODE_SIZE (TYPE_MODE (type)) <= 8)
+              || (INTEGRAL_TYPE_P (type)
+                  && GET_MODE_SIZE (TYPE_MODE (type)) <= 8)))
+        {
+          fields[n].type = type;
+          fields[n].offset = offset;
+          return n + 1;
+        }
+      return -1;
+    }
 }
-static int
-f64_arg_gpr_offset (CUMULATIVE_ARGS *cum, const function_arg_info &arg)
+struct f64_arg_info
 {
-  int off = cum->num_gprs;
-  /* Doubleword-aligned unnamed (vararg) args start on even boundary.  */
-  if (!arg.named && f64_arg_bytes (arg) > 8
-      && arg.type && TYPE_ALIGN (arg.type) > 64)
-    off += off & 1;
-  return off;
+  int gpr_offset, fpr_offset, num_gprs, num_fprs;
+  bool stack_p;
+};
+static rtx
+f64_pass_pair (machine_mode mode, int regno1, machine_mode mode1,
+               HOST_WIDE_INT offset1, int regno2, machine_mode mode2,
+               HOST_WIDE_INT offset2)
+{
+  return gen_rtx_PARALLEL
+    (mode, gen_rtvec (2,
+      gen_rtx_EXPR_LIST (VOIDmode, gen_rtx_REG (mode1, regno1),
+                         GEN_INT (offset1)),
+      gen_rtx_EXPR_LIST (VOIDmode, gen_rtx_REG (mode2, regno2),
+                         GEN_INT (offset2))));
+}
+static rtx
+f64_get_arg_info (f64_arg_info *info, const CUMULATIVE_ARGS *cum,
+                  machine_mode mode, const_tree type, bool named,
+                  bool return_p)
+{
+  memset (info, 0, sizeof (*info));
+  info->gpr_offset = cum->num_gprs;
+  info->fpr_offset = cum->num_fprs;
+  int gpr_base = 10, fpr_base = 40; /* a0 / v8, args and return alike */
+  if (TARGET_HARD_FLOAT && named)
+    {
+      f64_agg_field fields[2];
+      int n = (type && TREE_CODE (type) == RECORD_TYPE)
+        ? f64_flatten_aggregate (type, fields, 0, 0) : -1;
+      int n_float = 0, n_int = 0;
+      for (int i = 0; i < n; i++)
+        (SCALAR_FLOAT_TYPE_P (fields[i].type) ? n_float : n_int)++;
+      /* One/two-float aggregate in FP regs.  */
+      if (n > 0 && n_int == 0 && info->fpr_offset + n <= 8)
+        {
+          info->num_fprs = n;
+          if (n == 1)
+            {
+              rtx x = gen_rtx_REG (TYPE_MODE (fields[0].type),
+                                   fpr_base + info->fpr_offset);
+              if (mode != TYPE_MODE (fields[0].type))
+                x = gen_rtx_PARALLEL
+                  (mode, gen_rtvec (1, gen_rtx_EXPR_LIST
+                    (VOIDmode, x, GEN_INT (fields[0].offset))));
+              return x;
+            }
+          return f64_pass_pair (mode,
+                                fpr_base + info->fpr_offset,
+                                TYPE_MODE (fields[0].type), fields[0].offset,
+                                fpr_base + info->fpr_offset + 1,
+                                TYPE_MODE (fields[1].type), fields[1].offset);
+        }
+      /* Scalar / complex float in FP regs.  */
+      int n_fpr = (GET_MODE_CLASS (mode) == MODE_FLOAT
+                   && GET_MODE_SIZE (mode) <= 8) ? 1
+        : (GET_MODE_CLASS (mode) == MODE_COMPLEX_FLOAT
+           && GET_MODE_UNIT_SIZE (mode) <= 8) ? 2 : 0;
+      if (n_fpr && info->fpr_offset + n_fpr <= 8)
+        {
+          info->num_fprs = n_fpr;
+          if (n_fpr == 1)
+            return gen_rtx_REG (mode, fpr_base + info->fpr_offset);
+          return f64_pass_pair (mode, fpr_base + info->fpr_offset,
+                                GET_MODE_INNER (mode), 0,
+                                fpr_base + info->fpr_offset + 1,
+                                GET_MODE_INNER (mode),
+                                GET_MODE_UNIT_SIZE (mode));
+        }
+      /* One float + one int aggregate in an FP+GPR pair.  */
+      if (n == 2 && n_float == 1 && n_int == 1
+          && info->gpr_offset < 8 && info->fpr_offset < 8)
+        {
+          info->num_gprs = 1;
+          info->num_fprs = 1;
+          int regno[2];
+          for (int i = 0; i < 2; i++)
+            regno[i] = SCALAR_FLOAT_TYPE_P (fields[i].type)
+              ? fpr_base + info->fpr_offset
+              : gpr_base + info->gpr_offset;
+          return f64_pass_pair (mode, regno[0],
+                                TYPE_MODE (fields[0].type), fields[0].offset,
+                                regno[1],
+                                TYPE_MODE (fields[1].type), fields[1].offset);
+        }
+    }
+  /* GPR/stack partition (soft-float, varargs, FP regs exhausted).  */
+  HOST_WIDE_INT size = type && int_size_in_bytes (type) >= 0
+    ? int_size_in_bytes (type) : GET_MODE_SIZE (mode);
+  int words = (int) ((size + 7) / 8);
+  /* Doubleword-aligned unnamed (vararg) args start on an even boundary.  */
+  if (!named && size > 8 && type && TYPE_ALIGN (type) > 64)
+    info->gpr_offset += info->gpr_offset & 1;
+  info->num_gprs = info->gpr_offset < 8
+    ? MIN (words, 8 - info->gpr_offset) : 0;
+  info->stack_p = words > info->num_gprs;
+  if (info->num_gprs || return_p)
+    return gen_rtx_REG (mode, gpr_base + info->gpr_offset);
+  return NULL_RTX;
+}
+static void
+f64_arg_info_for (f64_arg_info *info, const CUMULATIVE_ARGS *cum,
+                  const function_arg_info &arg, rtx *result)
+{
+  if (f64_pass_by_reference (cumulative_args_t (), arg))
+    *result = f64_get_arg_info (info, cum, Pmode, NULL_TREE,
+                                arg.named, false);
+  else
+    *result = f64_get_arg_info (info, cum, arg.mode, arg.type,
+                                arg.named, false);
 }
 static rtx f64_function_arg (cumulative_args_t cum_v, const function_arg_info &arg)
 {
-  CUMULATIVE_ARGS *cum = get_cumulative_args (cum_v);
   if (arg.end_marker_p ()) return NULL_RTX;
-  int off = f64_arg_gpr_offset (cum, arg);
-  if (off >= 8) return NULL_RTX;
-  machine_mode mode = f64_pass_by_reference (cum_v, arg) ? Pmode : arg.mode;
-  return gen_rtx_REG (mode, 10 + off);
+  f64_arg_info info; rtx result;
+  f64_arg_info_for (&info, get_cumulative_args (cum_v), arg, &result);
+  return result;
 }
 static void f64_function_arg_advance (cumulative_args_t cum_v,
                                       const function_arg_info &arg)
 {
   CUMULATIVE_ARGS *cum = get_cumulative_args (cum_v);
-  int off = f64_arg_gpr_offset (cum, arg);
-  int words = f64_arg_words (arg);
-  cum->num_gprs = off + words;
-  if (cum->num_gprs > 8) cum->num_gprs = 8;
+  f64_arg_info info; rtx result;
+  f64_arg_info_for (&info, cum, arg, &result);
+  cum->num_gprs = MIN (8, info.gpr_offset + info.num_gprs);
+  cum->num_fprs = MIN (8, info.fpr_offset + info.num_fprs);
 }
 static int
 f64_arg_partial_bytes (cumulative_args_t cum_v, const function_arg_info &arg)
 {
-  CUMULATIVE_ARGS *cum = get_cumulative_args (cum_v);
-  int off = f64_arg_gpr_offset (cum, arg);
-  int words = f64_arg_words (arg);
-  if (off < 8 && off + words > 8) return (8 - off) * 8;
+  f64_arg_info info; rtx result;
+  f64_arg_info_for (&info, get_cumulative_args (cum_v), arg, &result);
+  if (info.stack_p && info.num_gprs > 0) return info.num_gprs * 8;
   return 0;
 }
 static unsigned int
@@ -343,15 +605,30 @@ f64_function_arg_boundary (machine_mode mode, const_tree type)
 }
 static rtx f64_function_value (const_tree ret_type, const_tree fn, bool)
 {
+  if (TARGET_HARD_FLOAT && !f64_return_in_memory (ret_type, fn))
+    {
+      CUMULATIVE_ARGS cum = { 0, 0 };
+      f64_arg_info info;
+      rtx result = f64_get_arg_info (&info, &cum, TYPE_MODE (ret_type),
+                                     ret_type, true, true);
+      if (result && (GET_CODE (result) == PARALLEL
+                     || (REG_P (result) && REGNO (result) >= 40)))
+        return result;
+    }
   int unsigned_p = TYPE_UNSIGNED (ret_type);
   machine_mode mode = promote_function_mode (ret_type, TYPE_MODE (ret_type),
                                              &unsigned_p, fn, 1);
   return gen_rtx_REG (mode, 10);
 }
 static rtx f64_libcall_value (machine_mode mode, const_rtx)
-{ return gen_rtx_REG (mode, 10); }
+{
+  if (TARGET_HARD_FLOAT && GET_MODE_CLASS (mode) == MODE_FLOAT
+      && GET_MODE_SIZE (mode) <= 8)
+    return gen_rtx_REG (mode, 40);
+  return gen_rtx_REG (mode, 10);
+}
 static bool f64_function_value_regno_p (const unsigned int regno)
-{ return regno == 10 || regno == 11; }
+{ return regno == 10 || regno == 11 || regno == 40 || regno == 41; }
 static bool f64_return_in_memory (const_tree type, const_tree)
 {
   if (GET_MODE_CLASS (TYPE_MODE (type)) == MODE_FLOAT && GET_MODE_SIZE (TYPE_MODE (type)) > 8) return true;
@@ -372,7 +649,8 @@ f64_setup_incoming_varargs (cumulative_args_t cum,
   if (!no_rtl && gp_saved > 0)
     {
       /* Save area sits below pretend area, contiguous above with the
-         incoming stack args once va_start adjusts past pretend.  */
+         incoming stack args once va_start adjusts past pretend.
+         Unnamed FP args arrive in GPRs, so no FP save area.  */
       rtx ptr = plus_constant (Pmode, virtual_incoming_args_rtx,
                                -gp_saved * 8);
       rtx mem = gen_frame_mem (BLKmode, ptr);

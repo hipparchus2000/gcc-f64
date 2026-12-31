@@ -54,20 +54,23 @@
 enum reg_class { NO_REGS, GENERAL_REGS, FP_REGS, MASK_REGS, ALL_REGS, LIM_REG_CLASSES };
 #define N_REG_CLASSES (int) LIM_REG_CLASSES
 #define REG_CLASS_NAMES { "NO_REGS", "GENERAL_REGS", "FP_REGS", "MASK_REGS", "ALL_REGS" }
+/* Contents are 32-bit words: GPR 0-31, v 32-63, k 64-71.  */
 #define REG_CLASS_CONTENTS { \
-  { 0x00000000, 0x00000000 }, \
-  { 0x00000000ffffffff, 0x0000000000000000 }, \
-  { 0xffffffff00000000, 0x0000000000000000 }, \
-  { 0x0000000000000000, 0x00000000000000ff }, \
-  { 0xffffffffffffffff, 0x00000000000000ff } }
+  { 0x00000000, 0x00000000, 0x00000000 }, \
+  { 0xffffffff, 0x00000000, 0x00000000 }, \
+  { 0x00000000, 0xffffffff, 0x00000000 }, \
+  { 0x00000000, 0x00000000, 0x000000ff }, \
+  { 0xffffffff, 0xffffffff, 0x000000ff } }
 #define REGNO_REG_CLASS(R) ((R) < 32 ? GENERAL_REGS : ((R) < 64 ? FP_REGS : MASK_REGS))
 #define REG_ALLOC_ORDER { \
   10,11,12,13,14,15,16,17, 5,6,7,28,29,30,31, 1, \
   9,18,19,20,21,22,23,24,25,26,27, 8, \
   0,2,3,4, \
-  32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47, \
-  48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63, \
+  40,41,42,43,44,45,46,47, 32,33,34,35,36,37,38,39, \
+  56,57,58,59,60,61,62,63, 48,49,50,51,52,53,54,55, \
   64,65,66,67,68,69,70,71, 72,73 }
+/* v regs are fixed in the soft-float ABI; conditional_register_usage
+   unfixed them for lp64d-f64.  v16-v23 are callee-saved there.  */
 #define FIXED_REGISTERS { \
   1,0,1,1,1,0,0,0, 0,0,0,0,0,0,0,0, \
   0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, \
@@ -78,7 +81,7 @@ enum reg_class { NO_REGS, GENERAL_REGS, FP_REGS, MASK_REGS, ALL_REGS, LIM_REG_CL
   1,1,1,1,1,1,1,1, 0,0,1,1,1,1,1,1, \
   1,1,0,0,0,0,0,0, 0,0,0,0,1,1,1,1, \
   1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, \
-  1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, \
+  0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1, \
   1,1,1,1,1,1,1,1, 1,1 }
 #define STACK_POINTER_REGNUM 2
 #define FRAME_POINTER_REGNUM 73
@@ -91,6 +94,7 @@ enum reg_class { NO_REGS, GENERAL_REGS, FP_REGS, MASK_REGS, ALL_REGS, LIM_REG_CL
   ((REGNO) == RETURN_ADDR_REGNUM || (REGNO) == STACK_POINTER_REGNUM)
 #define INCOMING_RETURN_ADDR_RTX gen_rtx_REG (Pmode, RETURN_ADDR_REGNUM)
 #define DWARF_FRAME_REGISTERS 72
+#define DWARF2_UNWIND_INFO 1
 #define DWARF_REG_TO_UNWIND_COLUMN(R) (R)
 #define REGNO_TO_DWARF_REGNO(R) (R)
 #define STACK_GROWS_DOWNWARD 1
@@ -106,8 +110,9 @@ enum reg_class { NO_REGS, GENERAL_REGS, FP_REGS, MASK_REGS, ALL_REGS, LIM_REG_CL
     { if ((MODE) == SImode) (UNSIGNEDP) = 0; (MODE) = word_mode; }
 #define INITIAL_ELIMINATION_OFFSET(FROM, TO, OFFSET) \
   ((OFFSET) = f64_initial_elimination_offset ((FROM), (TO)))
-typedef struct { int num_gprs; } CUMULATIVE_ARGS;
-#define INIT_CUMULATIVE_ARGS(CUM,FNTYPE,LIBNAME,INDIRECT,N_NAMED) ((CUM).num_gprs = 0)
+typedef struct { int num_gprs; int num_fprs; } CUMULATIVE_ARGS;
+#define INIT_CUMULATIVE_ARGS(CUM,FNTYPE,LIBNAME,INDIRECT,N_NAMED) \
+  do { (CUM).num_gprs = 0; (CUM).num_fprs = 0; } while (0)
 #define SLOW_BYTE_ACCESS 0
 #define FUNCTION_PROFILER(FILE, LABELNO) do { } while (0)
 #define NO_PROFILE_COUNTERS 1
@@ -118,7 +123,9 @@ typedef struct { int num_gprs; } CUMULATIVE_ARGS;
 #define REGNO_OK_FOR_BASE_P(N) ((N) < 32)
 #define REGNO_OK_FOR_INDEX_P(N) 0
 #define TRAMPOLINE_SIZE 32
-#define FUNCTION_ARG_REGNO_P(N) ((N) >= 10 && (N) <= 17)
+#define FUNCTION_ARG_REGNO_P(N) \
+  (((N) >= 10 && (N) <= 17) \
+   || (TARGET_HARD_FLOAT && (N) >= 40 && (N) <= 47))
 #define GLOBAL_ASM_OP "\t.globl\t"
 #define ASM_COMMENT_START "#"
 #define ASM_APP_ON ""

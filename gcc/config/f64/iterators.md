@@ -6,3 +6,5 @@
 (define_mode_iterator GPR [QI HI SI DI])
 (define_mode_attr load_insn [(QI "lb") (HI "lh") (SI "lw") (DI "ld")])
 (define_mode_attr store_insn [(QI "sb") (HI "sh") (SI "sw") (DI "sd")])
+(define_mode_iterator ANYF [SF DF])
+(define_mode_attr fmt [(SF "s") (DF "d")])
