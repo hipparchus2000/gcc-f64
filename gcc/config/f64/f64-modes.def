@@ -3,4 +3,12 @@
    it and/or modify it under the terms of the GNU General Public License
    as published by the Free Software Foundation; either version 3, or
    (at your option) any later version.  */
-/* No extra modes in slice 1.  */
+/* 128-bit SIMD (ISA section 8): V16QI V8HI V4SI V2DI, V4SF V2DF.
+   Mask registers k0-k7 hold one bit per lane; the bool modes below
+   are 2 bytes (16 mask bits) with nunits = lane count.  */
+VECTOR_MODES (INT, 16);
+VECTOR_MODES (FLOAT, 16);
+VECTOR_BOOL_MODE (V16BI, 16, BI, 2);
+VECTOR_BOOL_MODE (V8BI, 8, BI, 2);
+VECTOR_BOOL_MODE (V4BI, 4, BI, 2);
+VECTOR_BOOL_MODE (V2BI, 2, BI, 2);

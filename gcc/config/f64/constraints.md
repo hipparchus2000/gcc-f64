@@ -11,3 +11,6 @@
   (and (match_code "const_int") (match_test "ival == 0")))
 (define_constraint "S" "A symbol reference."
   (match_code "symbol_ref,label_ref"))
+(define_memory_constraint "A"
+  "An address that is held in a general-purpose register (atomic operand)."
+  (match_operand 0 "f64_atomic_memory_operand"))

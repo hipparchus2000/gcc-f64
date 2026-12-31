@@ -17,3 +17,6 @@
        (match_operand 0 "imm15_operand")))
 (define_predicate "symbol_operand"
   (match_code "symbol_ref,label_ref"))
+(define_predicate "f64_atomic_memory_operand"
+  (and (match_operand 0 "memory_operand")
+       (match_test "register_operand (XEXP (op, 0), Pmode)")))
