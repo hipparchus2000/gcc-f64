@@ -1897,6 +1897,8 @@ amdgcn-*-amdhsa)
 	thread_file=gcn
 	;;
 f64-*-elf*)
+	# GAS/BFD support %gnu_indirect_function + R_F64_IRELATIVE.
+	default_gnu_indirect_function=yes
 	tm_file="elfos.h newlib-stdint.h ${tm_file} ${cpu_type}/elf.h"
 	tmake_file="${tmake_file} f64/t-f64"
 	c_target_objs="${c_target_objs} f64-c.o"

@@ -38,6 +38,7 @@
 #include "builtins.h"
 #include "expmed.h"
 #include "optabs.h"
+#include "optabs-libfuncs.h"
 #include "targhooks.h"
 #include "target-def.h"
 
@@ -65,10 +66,11 @@ void f64_option_override (void)
   f64_tune_attr = (f64_tune == F64_TUNE_DEFAULT)
     ? (TARGET_HARD_FLOAT ? F64_TUNE_OOO : F64_TUNE_INORDER) : (int) f64_tune;
   init_machine_status = &f64_init_machine_status;
-  /* Slice 6: IE+LE TLS only (Jeff ABI decision 5); GD/LD deferred,
-     so the default TLS model is initial-exec, not global-dynamic.  */
-  if (flag_tls_default == TLS_MODEL_GLOBAL_DYNAMIC)
-    flag_tls_default = TLS_MODEL_INITIAL_EXEC;
+  /* GD/LD TLS (31 Dec 2026): flag_tls_default stays
+     global-dynamic, so decl_default_tls_model gives GD for
+     shared-library globals, LD for shared-library locals at -O,
+     and IE/LE for non-shared code, as on other ELF targets.
+     Explicit -ftls-model is a floor, not a force, likewise.  */
   if (f64_arch_string && strcmp (f64_arch_string, "f64") != 0)
     error ("unknown architecture %qs; only %<f64%> is supported in slice 1",
            f64_arch_string);
@@ -181,7 +183,15 @@ f64_output_movdi (rtx *operands, int which_alternative)
   if (SYMBOL_REF_P (x) && SYMBOL_REF_TLS_MODEL (x) == TLS_MODEL_INITIAL_EXEC)
     return "la.tls.le %0, %1";
   if (SYMBOL_REF_P (x) && SYMBOL_REF_TLS_MODEL (x) != 0)
-    return "la.tls.le %0, %1"; /* GD/LD rejected at expand */
+    {
+      /* GD/LD addresses are materialised only by the
+	 __tls_get_addr libcall in f64_expand_tls_address during
+	 expansion; a bare symbol here would give the GOT pair
+	 address, not the variable address.  Fail loudly.  */
+      error ("F64 TLS: global/local-dynamic address reached "
+	     "movdi output without __tls_get_addr expansion");
+      return "la.tls.gd %0, %1";
+    }
   if (flag_pic && SYMBOL_REF_P (x) && SYMBOL_REF_LOCAL_P (x))
     return "la.pic %0, %1";
   if (flag_pic && SYMBOL_REF_P (x))
@@ -470,6 +480,49 @@ f64_conditional_register_usage (void)
   for (int regno = 65; regno < 72; regno++)
     fixed_regs[regno] = TARGET_HARD_FLOAT ? 0 : 1;
 }
+/* Materialise the address of TLS symbol SYM into DEST.
+   LE/IE are single GAS pseudo sequences.  GD/LD load the address
+   of the GOT pair (DTPMOD, DTPREL) into a0 with la.tls.gd/ld and
+   call __tls_get_addr, modelled as a const libcall block (as in
+   the RISC-V backend) so CSE, regalloc and frame layout see the
+   call.  The F64 GOT pair always carries the variable's own
+   DTPREL offset, including for LD, so the call result is the
+   variable address directly; LD differs from GD only in the
+   input relocation (R_F64_TLS_LD_HI20) and in that the symbol
+   binds locally.  */
+static GTY(()) rtx f64_tls_get_addr_libfunc;
+void
+f64_expand_tls_address (rtx dest, rtx sym)
+{
+  enum tls_model model = SYMBOL_REF_TLS_MODEL (sym);
+  if (model == TLS_MODEL_LOCAL_EXEC
+      || (model == TLS_MODEL_INITIAL_EXEC && SYMBOL_REF_LOCAL_P (sym)))
+    emit_insn (gen_f64_tls_le (dest, sym));
+  else if (model == TLS_MODEL_INITIAL_EXEC)
+    emit_insn (gen_f64_tls_ie (dest, sym));
+  else if (model == TLS_MODEL_GLOBAL_DYNAMIC
+	   || model == TLS_MODEL_LOCAL_DYNAMIC)
+    {
+      rtx a0 = gen_rtx_REG (Pmode, 10);
+      if (!f64_tls_get_addr_libfunc)
+	f64_tls_get_addr_libfunc = init_one_libfunc ("__tls_get_addr");
+      rtx func = gen_rtx_MEM (FUNCTION_MODE, f64_tls_get_addr_libfunc);
+      start_sequence ();
+      if (model == TLS_MODEL_GLOBAL_DYNAMIC)
+	emit_insn (gen_f64_tls_gd (a0, sym));
+      else
+	emit_insn (gen_f64_tls_ld (a0, sym));
+      rtx_insn *insn = emit_call_insn (gen_call_value (a0, func,
+						      const0_rtx,
+						      NULL_RTX));
+      RTL_CONST_CALL_P (insn) = 1;
+      use_reg (&CALL_INSN_FUNCTION_USAGE (insn), a0);
+      rtx_insn *seq = end_sequence ();
+      emit_libcall_block (seq, dest, a0, sym);
+    }
+  else
+    gcc_unreachable ();
+}
 static rtx
 f64_legitimize_address (rtx x, rtx, machine_mode)
 {
@@ -488,8 +541,7 @@ f64_legitimize_address (rtx x, rtx, machine_mode)
       else if (SYMBOL_REF_TLS_MODEL (x) == TLS_MODEL_INITIAL_EXEC)
 	emit_insn (gen_f64_tls_le (reg, x)); /* local: LE, no GOT */
       else if (SYMBOL_REF_TLS_MODEL (x) != 0)
-	error ("F64 TLS: only initial-exec and local-exec models "
-	       "are supported (global/local-dynamic deferred)");
+	f64_expand_tls_address (reg, x); /* GD/LD via __tls_get_addr */
       else if (SYMBOL_REF_LOCAL_P (x))
 	emit_insn (gen_f64_pic_addr (reg, x)); /* local: PC-rel, no GOT */
       else
@@ -969,6 +1021,12 @@ f64_cannot_force_const_mem (machine_mode, rtx x)
 #define TARGET_CANNOT_FORCE_CONST_MEM f64_cannot_force_const_mem
 #undef TARGET_HAVE_TLS
 #define TARGET_HAVE_TLS 1
+/* GNU indirect functions: GAS accepts %gnu_indirect_function and
+   BFD generates R_F64_IRELATIVE for defined ifunc PLT/GOT slots
+   in shared, PIE and static links (31 Dec 2026).  The dynamic
+   linker / static __rela_iplt processing is libc's part.  */
+#undef TARGET_HAS_IFUNC_P
+#define TARGET_HAS_IFUNC_P hook_bool_void_true
 #undef TARGET_LEGITIMATE_CONSTANT_P
 #define TARGET_LEGITIMATE_CONSTANT_P f64_legitimate_constant_p
 #undef TARGET_ASM_ALIGNED_DI_OP
